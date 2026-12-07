@@ -1,0 +1,16 @@
+[project]
+name = "couch25k"
+version = "0.1.0"
+description = "Prepare Couch to 5K audio workouts from Navidrome playlists."
+requires-python = ">=3.11"
+dependencies = [
+    "httpx>=0.28,<1",
+    "numpy>=1.26,<3",
+    "streamlit>=1.68,<2",
+]
+
+[dependency-groups]
+dev = ["pytest>=8,<10"]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]

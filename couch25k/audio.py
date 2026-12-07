@@ -1,0 +1,255 @@
+import random
+import shutil
+import subprocess
+import wave
+from collections.abc import Callable
+from dataclasses import dataclass
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+import numpy as np
+
+from couch25k.navidrome import Navidrome, NavidromeError, Track
+from couch25k.workouts import Activity, Workout
+
+RATE = 44_100
+CHANNELS = 2
+FADE = RATE
+EDGE_FADE = RATE // 12
+SAMPLE = np.dtype("<i2")
+BLOCK = RATE * 4
+CUES = {
+    Activity.WARM_UP: "Start your warm-up walk.",
+    Activity.RUN: "Start running.",
+    Activity.WALK: "Start walking.",
+    Activity.COOL_DOWN: "Start your cool-down walk.",
+}
+FINISH = "Workout complete."
+
+
+class AudioError(Exception):
+    pass
+
+
+class TrackPool:
+    def __init__(self, tracks: list[Track], rng: random.Random):
+        self.tracks = {track.id: track for track in tracks}
+        self.unused = dict(self.tracks)
+        self.rng = rng
+
+    def take(self, seconds: float, previous: str | None) -> Track:
+        if not self.tracks:
+            raise AudioError("A selected playlist has no usable tracks. Check the playlist in Navidrome.")
+        if not self.unused:
+            self.unused = dict(self.tracks)
+        choices = [track for track in self.unused.values() if track.id != previous]
+        choices = choices or list(self.unused.values())
+        tolerance = min(seconds * 0.1, 30)
+        covering = []
+        shorter = []
+        for track in choices:
+            duration = track.seconds
+            if duration is not None and abs(duration - seconds) <= tolerance:
+                (covering if duration >= seconds else shorter).append(track)
+        track = self.rng.choice(covering or shorter or choices)
+        self.unused.pop(track.id)
+        return track
+
+    def discard(self, track_id: str):
+        self.tracks.pop(track_id, None)
+        self.unused.pop(track_id, None)
+
+
+@dataclass(frozen=True)
+class PCM:
+    path: Path
+    frames: int
+
+
+@dataclass
+class Clip:
+    audio: PCM
+    start: int
+    frames: int
+    track_id: str
+
+    @property
+    def end(self) -> int:
+        return self.start + self.frames
+
+
+def command(args: list[str], failure: str):
+    try:
+        subprocess.run(args, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, check=True, timeout=600)
+    except (OSError, subprocess.SubprocessError):
+        raise AudioError(failure) from None
+
+
+def decode(source: Path, destination: Path) -> PCM:
+    command(
+        ["ffmpeg", "-nostdin", "-v", "error", "-xerror", "-y", "-i", str(source), "-map", "0:a:0",
+         "-ar", str(RATE), "-ac", str(CHANNELS), "-c:a", "pcm_s16le", str(destination)],
+        "FFmpeg could not decode the audio.",
+    )
+    try:
+        with wave.open(str(destination), "rb") as audio:
+            frames = audio.getnframes()
+    except (wave.Error, EOFError):
+        raise AudioError("FFmpeg did not produce usable audio.") from None
+    if frames < 1:
+        raise AudioError("The audio is empty.")
+    return PCM(destination, frames)
+
+
+class Sources:
+    def __init__(self, navidrome: Navidrome, scratch: Path):
+        self.navidrome = navidrome
+        self.scratch = scratch
+        self.cache: dict[str, PCM | None] = {}
+
+    def take(self, pool: TrackPool, target: int, previous: str | None) -> tuple[str, PCM]:
+        while True:
+            track = pool.take(target / RATE, previous)
+            if track.id not in self.cache:
+                raw = self.scratch / "download"
+                wav = self.scratch / f"track-{len(self.cache)}.wav"
+                try:
+                    self.navidrome.download(track, raw)
+                    self.cache[track.id] = decode(raw, wav)
+                except (NavidromeError, AudioError):
+                    self.cache[track.id] = None
+                    wav.unlink(missing_ok=True)
+                finally:
+                    raw.unlink(missing_ok=True)
+            if (audio := self.cache[track.id]) is not None:
+                return track.id, audio
+            pool.discard(track.id)
+
+
+def schedule(workout: Workout, sources: Sources, running: TrackPool | None, walking: TrackPool | None,
+             report: Callable[[str], None]) -> list[Clip]:
+    clips: list[Clip] = []
+    boundary = 0
+    for index, section in enumerate(workout.sections, 1):
+        report(f"Selecting and fetching tracks · section {index} of {len(workout.sections)}")
+        pool = running if section.activity == Activity.RUN else walking
+        assert pool is not None
+        cursor = boundary
+        boundary += section.seconds * RATE
+        first = True
+        while cursor < boundary:
+            last = clips[-1] if clips else None
+            remaining = boundary - cursor
+            target = remaining if first else remaining + min(FADE, last.frames // 2)
+            track_id, audio = sources.take(pool, target, last.track_id if last else None)
+            overlap = 0
+            if last:
+                prior_end = clips[-2].end if len(clips) > 1 else last.start
+                unblended = last.end - max(last.start, prior_end)
+                overlap = min(FADE, unblended // 2, audio.frames // 2)
+                if first:
+                    # The incoming track starts on the cue. Blend the spare tail of the outgoing track.
+                    last.frames += min(overlap, last.audio.frames - last.frames, remaining // 2)
+                    overlap = 0
+            start = cursor - overlap
+            frames = min(audio.frames, boundary - start)
+            clips.append(Clip(audio, start, frames, track_id))
+            cursor = start + frames
+            first = False
+    return clips
+
+
+def read_pcm(reader: wave.Wave_read, frames: int) -> np.ndarray:
+    return np.frombuffer(reader.readframes(frames), dtype=SAMPLE).reshape(-1, CHANNELS)
+
+
+def ramp(frames: int) -> np.ndarray:
+    return np.linspace(0, 1, frames, dtype=np.float32)[:, None]
+
+
+def mix_music(output: np.memmap, clips: list[Clip]):
+    previous_end = 0
+    for index, clip in enumerate(clips):
+        overlap = previous_end - clip.start
+        next_start = clips[index + 1].start if index + 1 < len(clips) else clip.end
+        fade_in = min(EDGE_FADE, clip.frames // 2) if overlap == 0 else 0
+        fade_out = min(EDGE_FADE, (clip.frames - overlap) // 2) if next_start == clip.end else 0
+        with wave.open(str(clip.audio.path), "rb") as reader:
+            pos = clip.start
+            if overlap:
+                weights = ramp(overlap)
+                incoming = read_pcm(reader, overlap) * (0.8 * weights)
+                output[pos:pos + overlap] = output[pos:pos + overlap] * (1 - weights) + incoming
+                pos += overlap
+            if fade_in:
+                output[pos:pos + fade_in] = read_pcm(reader, fade_in) * (0.8 * ramp(fade_in))
+                pos += fade_in
+            while pos < clip.end - fade_out:
+                size = min(BLOCK, clip.end - fade_out - pos)
+                output[pos:pos + size] = read_pcm(reader, size) * 0.8
+                pos += size
+            if fade_out:
+                output[pos:clip.end] = read_pcm(reader, fade_out) * (0.8 * ramp(fade_out)[::-1])
+        previous_end = clip.end
+
+
+def spoken(text: str, scratch: Path, number: int) -> PCM:
+    raw = scratch / f"speech-{number}.wav"
+    command(["espeak-ng", "-v", "en", "-w", str(raw), text], "Could not generate spoken cues on the server.")
+    return decode(raw, scratch / f"cue-{number}.wav")
+
+
+def mix_cue(output: np.memmap, audio: PCM, start: int, limit: int):
+    size = min(audio.frames, limit)
+    with wave.open(str(audio.path), "rb") as reader:
+        voice = read_pcm(reader, size).astype(np.float32)
+    fade = min(EDGE_FADE, size)
+    voice[-fade:] *= ramp(fade)[::-1]
+    background = output[start:start + size] * 0.26
+    output[start:start + size] = background + voice * 0.75
+    release = min(RATE // 4, limit - size)
+    if release:
+        output[start + size:start + size + release] = (
+            output[start + size:start + size + release] * (0.26 + 0.74 * ramp(release))
+        )
+
+
+def render(navidrome: Navidrome, workout: Workout, running_id: str, walking_id: str,
+           output: Path, report: Callable[[str], None], *, scratch_dir: Path):
+    if not shutil.which("ffmpeg"):
+        raise AudioError("Install FFmpeg on the server to render workout audio.")
+    if not shutil.which("espeak-ng"):
+        raise AudioError("Install eSpeak NG on the server to generate spoken cues.")
+    rng = random.Random()
+    with TemporaryDirectory(prefix="render-", dir=scratch_dir) as temporary:
+        scratch = Path(temporary)
+        sources = Sources(navidrome, scratch)
+        by_activity = {section.activity == Activity.RUN for section in workout.sections}
+        pools = {}
+        for playlist_id in dict.fromkeys(running_id if running else walking_id for running in by_activity):
+            pools[playlist_id] = TrackPool(navidrome.tracks(playlist_id), rng)
+        clips = schedule(workout, sources, pools.get(running_id), pools.get(walking_id), report)
+        report("Mixing music and spoken cues")
+        phrases = dict.fromkeys([*(CUES[section.activity] for section in workout.sections), FINISH])
+        cues = {text: spoken(text, scratch, number) for number, text in enumerate(phrases)}
+        audio_file = scratch / "mix.pcm"
+        workout_frames = workout.seconds * RATE
+        finish = cues[FINISH]
+        total_frames = workout_frames + finish.frames
+        mix = np.memmap(audio_file, mode="w+", dtype=SAMPLE, shape=(total_frames, CHANNELS))
+        mix_music(mix, clips)
+        position = 0
+        for section in workout.sections:
+            frames = section.seconds * RATE
+            mix_cue(mix, cues[CUES[section.activity]], position, frames)
+            position += frames
+        mix_cue(mix, finish, workout_frames, finish.frames)
+        mix.flush()
+        del mix
+        report("Encoding the finished workout")
+        command(
+            ["ffmpeg", "-nostdin", "-v", "error", "-y", "-f", "s16le", "-ar", str(RATE), "-ac", str(CHANNELS),
+             "-i", str(audio_file), "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart",
+             "-f", "ipod", str(output)],
+            "FFmpeg could not encode the workout.",
+        )
