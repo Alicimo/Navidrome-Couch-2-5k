@@ -4,12 +4,14 @@ import shutil
 import subprocess
 import wave
 from pathlib import Path
+from urllib.parse import urlencode
 
 import httpx
 import numpy as np
 import pytest
-from streamlit.testing.v1 import AppTest
+from litestar.testing import TestClient
 
+from app import create_app
 from couch25k import audio
 from couch25k.navidrome import Navidrome, NavidromeConfig, Track
 from couch25k.storage import RenderInProgress, Store
@@ -60,26 +62,46 @@ def test_database_history_survives_restart(tmp_path):
     assert store.get(run_id).workout == workout
 
 
-def test_custom_editor_reopens_and_preserves_a_reordered_draft(tmp_path, monkeypatch):
+def test_custom_workout_and_media_routes(tmp_path, monkeypatch):
     monkeypatch.setenv("COUCH25K_DATA_DIR", str(tmp_path))
-    monkeypatch.setenv("COUCH25K_MEDIA_DIR", str(tmp_path / "audio"))
+    media = tmp_path / "audio"
+    media.mkdir()
+    monkeypatch.setenv("COUCH25K_MEDIA_DIR", str(media))
     monkeypatch.delenv("NAVIDROME_URL", raising=False)
     store = Store(tmp_path / "workouts.sqlite3")
     workout = Workout("Custom workout", (Section(Activity.WALK, 8), Section(Activity.RUN, 12)))
     run_id = store.create(workout, "run", "walk")
     store.update(run_id, "ready")
+    (media / f"{run_id}.m4a").write_bytes(b"mock-audio")
 
-    app = AppTest.from_file(Path(__file__).resolve().parents[1] / "app.py").run()
-    app.get("button_group")[0].select("History").run()
-    app.button(key=f"edit-{run_id}").click().run()
-    assert app.get("button_group")[0].value == "Custom workout"
-    assert [field.value for field in app.text_input] == ["0:08", "0:12"]
-    app.text_input[0].set_value("1:02").run()
-    next(button for button in app.button if button.label == "Move down" and not button.proto.disabled).click().run()
-    app.get("button_group")[0].select("NHS plan").run()
-    app.get("button_group")[0].select("Custom workout").run()
-    assert [field.value for field in app.text_input] == ["0:12", "1:02"]
-    assert not list(app.exception)
+    with TestClient(create_app()) as client:
+        nhs = client.get("/")
+        assert '<ol class="intervals">' in nhs.text
+        assert '<span>Run</span><time datetime="PT60S">1:00</time>' in nhs.text
+        assert 'Each workout starts and ends with a 5-minute walk.' in nhs.text
+        assert '<span>Warm-up walk</span>' not in nhs.text
+        history = client.get("/?view=history")
+        assert f"from_run={run_id}" in history.text
+        custom = client.get(f"/?view=custom&from_run={run_id}")
+        assert custom.text.index('value="0:08"') < custom.text.index('value="0:12"')
+        invalid = urlencode([("activity", "Walk"), ("duration", "0:00"), ("activity", "Run"), ("duration", "0:12")])
+        error = client.post("/runs", content=invalid, follow_redirects=False,
+                            headers={"Content-Type": "application/x-www-form-urlencoded"})
+        assert error.status_code == 303
+        assert "above+zero" in error.headers["location"]
+
+        player = client.get(f"/runs/{run_id}")
+        assert f'<audio controls preload="metadata" src="/app/static/{run_id}.m4a"' in player.text
+        url = f"/app/static/{run_id}.m4a"
+        response = client.get(url, headers={"Range": "bytes=0-1"})
+        assert response.status_code == 206
+        assert response.headers["content-type"] == "audio/mp4"
+        assert response.headers["content-range"] == "bytes 0-1/10"
+        assert response.content == b"mo"
+        assert client.head(url).headers["content-length"] == "10"
+        assert client.get(url, headers={"Range": "bytes=100-"}).status_code == 416
+        assert client.post(f"/runs/{run_id}/complete", follow_redirects=False).status_code == 303
+        assert store.get(run_id).completed_at
 
 
 def test_schedule_preserves_section_start_and_uses_spare_tail():
@@ -92,8 +114,8 @@ def test_schedule_preserves_section_start_and_uses_spare_tail():
     walking = audio.TrackPool([Track("a", 7)], random.Random(1))
     running = audio.TrackPool([Track("b", 6), Track("c", 6)], random.Random(1))
     clips = audio.schedule(workout, FixtureSources(), running, walking, lambda message: None)
-    assert [clip.start / audio.RATE for clip in clips] == [0, 4, 9]
-    assert [clip.end / audio.RATE for clip in clips] == [5, 10, 14]
+    assert [clip.start / audio.RATE for clip in clips] == [0, 4, 8]
+    assert [clip.end / audio.RATE for clip in clips] == [6, 10, 14]
 
 
 def make_tone(path, seconds, hz):
@@ -103,6 +125,22 @@ def make_tone(path, seconds, hz):
         writer.setparams((2, 2, audio.RATE, 0, "NONE", "not compressed"))
         writer.writeframes(np.repeat(tone[:, None], 2, axis=1).tobytes())
     return audio.PCM(path, len(tone))
+
+
+def test_cue_ducks_music_gradually_on_both_sides(tmp_path):
+    silent_cue = make_tone(tmp_path / "cue.wav", 0.2, 0)
+    start = audio.RATE
+    end = start + silent_cue.frames
+    music = np.full((2 * audio.RATE, audio.CHANNELS), 10000, dtype=audio.SAMPLE)
+
+    audio.mix_cues(music, [(start, silent_cue)])
+
+    padding = audio.RATE // 2
+    assert music[start - padding - 1, 0] == 10000
+    assert 6200 < music[start - padding // 2, 0] < 6400
+    assert music[start, 0] == music[end - 1, 0] == 2600
+    assert 6200 < music[end + padding // 2, 0] < 6400
+    assert music[end + padding, 0] == 10000
 
 
 @pytest.mark.skipif(not shutil.which("ffmpeg"), reason="FFmpeg is required for the render test")

@@ -1,0 +1,31 @@
+{% extends 'base.html' %}
+{% block title %}{{ run.workout.title }} · Couch to 5K{% endblock %}
+{% block content %}
+  <a class="text-link" href="/?view={{ 'nhs' if run.workout.key else 'custom' }}">← Back to workouts</a>
+  <h1>{{ run.workout.title }}</h1>
+  <section class="card player">
+    {% if run.status == 'preparing' %}
+      <h2>Preparing audio</h2>
+      <p data-status="/runs/{{ run.id }}/status" role="status">{{ run.message }}</p>
+      <noscript><a class="text-link" href="/runs/{{ run.id }}">Check preparation status</a></noscript>
+    {% elif run.status == 'failed' %}
+      <h2>Preparation failed</h2>
+      <p role="alert">{{ run.message }}</p>
+    {% elif audio_url %}
+      <h2>Ready to play</h2>
+      <audio controls preload="metadata" src="{{ audio_url }}" aria-label="Audio for {{ run.workout.title }}"></audio>
+    {% else %}
+      <h2>Audio expired</h2>
+      <p>Prepare this workout again for a fresh mix.</p>
+    {% endif %}
+    <div class="actions">
+      {% if run.completed_at %}<strong class="completed">Completed</strong>{% endif %}
+      {% if run.status == 'ready' and not run.completed_at %}
+        <form action="/runs/{{ run.id }}/complete" method="post"><button type="submit" class="subtle">Mark complete</button></form>
+      {% endif %}
+      {% if run.status != 'preparing' and not audio_url %}
+        <form action="/runs/{{ run.id }}/retry" method="post"><button type="submit">Prepare again</button></form>
+      {% endif %}
+    </div>
+  </section>
+{% endblock %}

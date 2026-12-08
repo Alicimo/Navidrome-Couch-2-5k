@@ -1,0 +1,18 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#18251d">
+  <title>{% block title %}Couch to 5K{% endblock %}</title>
+  <link rel="stylesheet" href="/assets/main.css">
+  <script src="/assets/main.js" defer></script>
+</head>
+<body>
+  <main class="shell">
+    <header class="masthead"><a href="/">Couch to <span>5K</span></a></header>
+    {% if message %}<p class="notice" role="alert">{{ message }}</p>{% endif %}
+    {% block content %}{% endblock %}
+  </main>
+</body>
+</html>

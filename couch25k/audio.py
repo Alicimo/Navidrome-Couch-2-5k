@@ -14,8 +14,11 @@ from couch25k.workouts import Activity, Workout
 
 RATE = 44_100
 CHANNELS = 2
-FADE = RATE
-EDGE_FADE = RATE // 12
+CROSSFADE = RATE * 2
+MUSIC_EDGE_FADE = RATE // 2
+CUE_PADDING = RATE // 2
+CUE_EDGE_FADE = RATE // 20
+DUCK_GAIN = 0.26
 SAMPLE = np.dtype("<i2")
 BLOCK = RATE * 4
 CUES = {
@@ -140,13 +143,13 @@ def schedule(workout: Workout, sources: Sources, running: TrackPool | None, walk
         while cursor < boundary:
             last = clips[-1] if clips else None
             remaining = boundary - cursor
-            target = remaining if first else remaining + min(FADE, last.frames // 2)
+            target = remaining if first else remaining + min(CROSSFADE, last.frames // 2)
             track_id, audio = sources.take(pool, target, last.track_id if last else None)
             overlap = 0
             if last:
                 prior_end = clips[-2].end if len(clips) > 1 else last.start
                 unblended = last.end - max(last.start, prior_end)
-                overlap = min(FADE, unblended // 2, audio.frames // 2)
+                overlap = min(CROSSFADE, unblended // 2, audio.frames // 2)
                 if first:
                     # The incoming track starts on the cue. Blend the spare tail of the outgoing track.
                     last.frames += min(overlap, last.audio.frames - last.frames, remaining // 2)
@@ -172,8 +175,8 @@ def mix_music(output: np.memmap, clips: list[Clip]):
     for index, clip in enumerate(clips):
         overlap = previous_end - clip.start
         next_start = clips[index + 1].start if index + 1 < len(clips) else clip.end
-        fade_in = min(EDGE_FADE, clip.frames // 2) if overlap == 0 else 0
-        fade_out = min(EDGE_FADE, (clip.frames - overlap) // 2) if next_start == clip.end else 0
+        fade_in = min(MUSIC_EDGE_FADE, clip.frames // 2) if overlap == 0 else 0
+        fade_out = min(MUSIC_EDGE_FADE, (clip.frames - overlap) // 2) if next_start == clip.end else 0
         with wave.open(str(clip.audio.path), "rb") as reader:
             pos = clip.start
             if overlap:
@@ -199,19 +202,29 @@ def spoken(text: str, scratch: Path, number: int) -> PCM:
     return decode(raw, scratch / f"cue-{number}.wav")
 
 
-def mix_cue(output: np.memmap, audio: PCM, start: int, limit: int):
-    size = min(audio.frames, limit)
-    with wave.open(str(audio.path), "rb") as reader:
-        voice = read_pcm(reader, size).astype(np.float32)
-    fade = min(EDGE_FADE, size)
-    voice[-fade:] *= ramp(fade)[::-1]
-    background = output[start:start + size] * 0.26
-    output[start:start + size] = background + voice * 0.75
-    release = min(RATE // 4, limit - size)
-    if release:
-        output[start + size:start + size + release] = (
-            output[start + size:start + size + release] * (0.26 + 0.74 * ramp(release))
-        )
+def mix_cues(output: np.memmap, cues: list[tuple[int, PCM]]):
+    previous_end = 0
+    for index, (start, audio) in enumerate(cues):
+        has_next = index + 1 < len(cues)
+        next_start = cues[index + 1][0] if has_next else len(output)
+        end = min(start + audio.frames, next_start)
+        # Split short gaps between adjacent cues so their music fades never overlap.
+        attack = min(CUE_PADDING, (start - previous_end) // (2 if index else 1))
+        release = min(CUE_PADDING, (next_start - end) // (2 if has_next else 1))
+        if attack:
+            gain = DUCK_GAIN + (1 - DUCK_GAIN) * ramp(attack)[::-1]
+            output[start - attack:start] = output[start - attack:start] * gain
+        if release:
+            gain = DUCK_GAIN + (1 - DUCK_GAIN) * ramp(release)
+            output[end:end + release] = output[end:end + release] * gain
+        with wave.open(str(audio.path), "rb") as reader:
+            voice = read_pcm(reader, end - start).astype(np.float32)
+        fade = min(CUE_EDGE_FADE, len(voice) // 2)
+        if fade:
+            voice[:fade] *= ramp(fade)
+            voice[-fade:] *= ramp(fade)[::-1]
+        output[start:end] = output[start:end] * DUCK_GAIN + voice * 0.75
+        previous_end = end
 
 
 def render(navidrome: Navidrome, workout: Workout, running_id: str, walking_id: str,
@@ -239,11 +252,12 @@ def render(navidrome: Navidrome, workout: Workout, running_id: str, walking_id: 
         mix = np.memmap(audio_file, mode="w+", dtype=SAMPLE, shape=(total_frames, CHANNELS))
         mix_music(mix, clips)
         position = 0
+        cue_timeline = []
         for section in workout.sections:
-            frames = section.seconds * RATE
-            mix_cue(mix, cues[CUES[section.activity]], position, frames)
-            position += frames
-        mix_cue(mix, finish, workout_frames, finish.frames)
+            cue_timeline.append((position, cues[CUES[section.activity]]))
+            position += section.seconds * RATE
+        cue_timeline.append((workout_frames, finish))
+        mix_cues(mix, cue_timeline)
         mix.flush()
         del mix
         report("Encoding the finished workout")

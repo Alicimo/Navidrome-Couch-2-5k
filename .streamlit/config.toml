@@ -1,7 +1,0 @@
-[server]
-headless = true
-enableStaticServing = true
-fileWatcherType = "none"
-
-[browser]
-gatherUsageStats = false
