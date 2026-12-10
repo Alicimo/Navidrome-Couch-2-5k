@@ -57,6 +57,9 @@ button:disabled { opacity: .46; cursor: default; }
 .settings .text-link { margin-top: .45rem; }
 .player { margin-top: .85rem; }
 .player audio { display: block; width: 100%; margin: .75rem 0 1rem; }
+.encoding-progress:not([hidden]) { display: flex; align-items: center; gap: .75rem; }
+.encoding-progress progress { flex: 1; min-width: 0; height: .85rem; accent-color: #315637; }
+.encoding-progress span { min-width: 4ch; text-align: right; font-variant-numeric: tabular-nums; color: var(--muted); }
 .completed { color: #2f6035; }
 .workout-footer { display: flex; flex-wrap: wrap; gap: .65rem; align-items: center; justify-content: space-between; margin-top: 1rem; }
 .workout-footer p { margin: 0; }

@@ -154,9 +154,12 @@ def create_app() -> Litestar:
         return html("run.html", run=run, audio_url=audio_url, message=message)
 
     @get("/runs/{run_id:str}/status", sync_to_thread=True)
-    def run_status(run_id: FromPath[str]) -> Response[dict[str, str]]:
+    def run_status(run_id: FromPath[str]) -> Response[dict[str, str | int | None]]:
         run = get_run(run_id)
-        return Response({"status": run.status, "message": run.message}, headers={"Cache-Control": "no-store"})
+        return Response(
+            {"status": run.status, "message": run.message, "encoding_progress": run.encoding_progress},
+            headers={"Cache-Control": "no-store"},
+        )
 
     @post("/runs/{run_id:str}/complete", sync_to_thread=True)
     def complete(run_id: FromPath[str]) -> Redirect:

@@ -25,13 +25,14 @@ class Run:
     completed_at: float | None
     status: str
     message: str
+    encoding_progress: int | None = None
 
     @classmethod
     def from_row(cls, row: sqlite3.Row):
         sections = tuple(Section(Activity(activity), seconds) for activity, seconds in json.loads(row["sections"]))
         workout = Workout(row["title"], sections, row["workout_key"])
         return cls(row["id"], workout, row["running_id"], row["walking_id"], row["created_at"],
-                   row["completed_at"], row["status"], row["message"])
+                   row["completed_at"], row["status"], row["message"], row["encoding_progress"])
 
 
 class Store:
@@ -55,11 +56,15 @@ class Store:
                     ready_at REAL,
                     completed_at REAL,
                     status TEXT NOT NULL CHECK (status IN ('preparing', 'ready', 'failed')),
-                    message TEXT NOT NULL
+                    message TEXT NOT NULL,
+                    encoding_progress INTEGER
                 );
                 CREATE UNIQUE INDEX IF NOT EXISTS one_preparing
                 ON runs (status) WHERE status = 'preparing';
             """)
+            columns = {column["name"] for column in db.execute("PRAGMA table_info(runs)")}
+            if "encoding_progress" not in columns:
+                db.execute("ALTER TABLE runs ADD COLUMN encoding_progress INTEGER")
 
     @contextmanager
     def connect(self):
@@ -83,23 +88,26 @@ class Store:
         with self.connect() as db:
             cursor = db.execute("""
                 INSERT INTO runs (id, workout_key, title, sections, running_id, walking_id, created_at, status, message)
-                VALUES (?, ?, ?, ?, ?, ?, ?, 'preparing', 'Getting the playlists ready')
+                VALUES (?, ?, ?, ?, ?, ?, ?, 'preparing', 'Getting music and cues ready')
                 ON CONFLICT (status) WHERE status = 'preparing' DO NOTHING
             """, (run_id, workout.key, workout.title, sections, running_id, walking_id, time()))
             if cursor.rowcount == 0:
                 raise RenderInProgress
         return run_id
 
-    def update(self, run_id: str, status: str, message: str = ""):
+    def update(self, run_id: str, status: str, message: str = "", *, encoding_progress: int | None = None):
         ready_at = time() if status == "ready" else None
         with self.connect() as db:
-            db.execute("UPDATE runs SET status = ?, message = ?, ready_at = ? WHERE id = ? AND status = 'preparing'",
-                       (status, message, ready_at, run_id))
+            db.execute("""
+                UPDATE runs SET status = ?, message = ?, ready_at = ?, encoding_progress = ?
+                WHERE id = ? AND status = 'preparing'
+            """, (status, message, ready_at, encoding_progress, run_id))
 
     def interrupt(self) -> list[str]:
         with self.connect() as db:
             rows = db.execute("""
-                UPDATE runs SET status = 'failed', message = 'Preparation was interrupted by a server restart.'
+                UPDATE runs SET status = 'failed', message = 'Preparation was interrupted by a server restart.',
+                    encoding_progress = NULL
                 WHERE status = 'preparing' RETURNING id
             """).fetchall()
         return [row["id"] for row in rows]

@@ -6,6 +6,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from time import monotonic
 
 import numpy as np
 
@@ -21,6 +22,7 @@ CUE_EDGE_FADE = RATE // 20
 DUCK_GAIN = 0.26
 SAMPLE = np.dtype("<i2")
 BLOCK = RATE * 4
+COMMAND_TIMEOUT = 600
 CUES = {
     Activity.WARM_UP: "Start your warm-up walk.",
     Activity.RUN: "Start running.",
@@ -83,7 +85,7 @@ class Clip:
 
 def command(args: list[str], failure: str):
     try:
-        subprocess.run(args, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, check=True, timeout=600)
+        subprocess.run(args, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, check=True, timeout=COMMAND_TIMEOUT)
     except (OSError, subprocess.SubprocessError):
         raise AudioError(failure) from None
 
@@ -227,8 +229,60 @@ def mix_cues(output: np.memmap, cues: list[tuple[int, PCM]]):
         previous_end = end
 
 
+def encode(source: Path, output: Path, frames: int, report: Callable[[int], None] | None):
+    args = [
+        "ffmpeg", "-nostdin", "-v", "error", "-y", "-f", "s16le", "-ar", str(RATE), "-ac", str(CHANNELS),
+        "-i", str(source), "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart",
+        "-f", "ipod", str(output),
+    ]
+    failure = "FFmpeg could not encode the workout."
+    if report is None:
+        command(args, failure)
+        return
+
+    args[1:1] = ["-progress", "pipe:1"]
+    progress_path = source.with_suffix(".progress")
+    report(0)
+    last_percent = 0
+    pending = b""
+    try:
+        with (
+            progress_path.open("wb") as writer,
+            progress_path.open("rb") as reader,
+            subprocess.Popen(args, stdout=writer, stderr=subprocess.DEVNULL) as process,
+        ):
+            deadline = monotonic() + COMMAND_TIMEOUT
+            try:
+                while process.returncode is None:
+                    remaining = deadline - monotonic()
+                    if remaining <= 0:
+                        raise AudioError(failure)
+                    try:
+                        process.wait(timeout=min(0.5, remaining))
+                    except subprocess.TimeoutExpired:
+                        pass
+                    # Keep any partial line for the next read while FFmpeg is still writing.
+                    *lines, pending = (pending + reader.read()).split(b"\n")
+                    for line in lines:
+                        key, _, value = line.partition(b"=")
+                        if key == b"out_time_us" and value.isdigit():
+                            percent = min(99, int(value) * RATE * 100 // (frames * 1_000_000))
+                            if percent > last_percent:
+                                report(percent)
+                                last_percent = percent
+            finally:
+                if process.returncode is None:
+                    process.kill()
+            if process.returncode != 0:
+                raise AudioError(failure)
+    except OSError:
+        raise AudioError(failure) from None
+    report(100)
+
+
 def render(navidrome: Navidrome, workout: Workout, running_id: str, walking_id: str,
-           output: Path, report: Callable[[str], None], *, scratch_dir: Path):
+           output: Path, report: Callable[[str], None], *, scratch_dir: Path,
+           report_encoding: Callable[[str, int], None] | None = None):
     if not shutil.which("ffmpeg"):
         raise AudioError("Install FFmpeg on the server to render workout audio.")
     if not shutil.which("espeak-ng"):
@@ -260,10 +314,9 @@ def render(navidrome: Navidrome, workout: Workout, running_id: str, walking_id: 
         mix_cues(mix, cue_timeline)
         mix.flush()
         del mix
-        report("Encoding the finished workout")
-        command(
-            ["ffmpeg", "-nostdin", "-v", "error", "-y", "-f", "s16le", "-ar", str(RATE), "-ac", str(CHANNELS),
-             "-i", str(audio_file), "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart",
-             "-f", "ipod", str(output)],
-            "FFmpeg could not encode the workout.",
-        )
+        message = "Encoding the finished workout"
+        if report_encoding is None:
+            report(message)
+            encode(audio_file, output, total_frames, None)
+        else:
+            encode(audio_file, output, total_frames, lambda percent: report_encoding(message, percent))

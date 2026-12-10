@@ -61,6 +61,10 @@ if (editor) {
 
 const status = document.querySelector('[data-status]');
 if (status) {
+  const encoding = document.querySelector('[data-encoding-progress]');
+  const bar = encoding.querySelector('progress');
+  const percentage = encoding.querySelector('span');
+
   async function checkStatus() {
     try {
       const response = await fetch(status.dataset.status, { cache: 'no-store' });
@@ -70,10 +74,15 @@ if (status) {
           window.location.reload();
           return;
         }
-        status.textContent = run.message;
+        if (status.textContent !== run.message) status.textContent = run.message;
+        encoding.hidden = !Number.isInteger(run.encoding_progress);
+        if (!encoding.hidden) {
+          bar.value = run.encoding_progress;
+          percentage.textContent = `${run.encoding_progress}%`;
+        }
       }
     } catch { /* Keep polling after a transient connection failure. */ }
-    window.setTimeout(checkStatus, 1200);
+    window.setTimeout(checkStatus, 500);
   }
-  window.setTimeout(checkStatus, 800);
+  window.setTimeout(checkStatus, 500);
 }

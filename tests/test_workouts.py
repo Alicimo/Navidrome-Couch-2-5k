@@ -53,11 +53,13 @@ def test_database_history_survives_restart(tmp_path):
     store.update(run_id, "ready")
     store.complete(store.get(run_id))
     interrupted_id = store.create(workout, "run", "walk")
+    store.update(interrupted_id, "preparing", "Encoding the finished workout", encoding_progress=42)
 
     store = Store(database)
     assert store.interrupt() == [interrupted_id]
     assert store.playlists() == ("run", "walk")
     assert store.history()[0].status == "failed"
+    assert store.get(interrupted_id).encoding_progress is None
     assert store.get(run_id).completed_at
     assert store.get(run_id).workout == workout
 
@@ -102,6 +104,24 @@ def test_custom_workout_and_media_routes(tmp_path, monkeypatch):
         assert client.get(url, headers={"Range": "bytes=100-"}).status_code == 416
         assert client.post(f"/runs/{run_id}/complete", follow_redirects=False).status_code == 303
         assert store.get(run_id).completed_at
+
+        preparing_id = store.create(workout, "run", "walk")
+        status_url = f"/runs/{preparing_id}/status"
+        assert client.get(status_url).json() == {
+            "status": "preparing", "message": "Getting music and cues ready", "encoding_progress": None,
+        }
+        assert "data-encoding-progress hidden" in client.get(f"/runs/{preparing_id}").text
+
+        store.update(preparing_id, "preparing", "Encoding the finished workout", encoding_progress=42)
+        assert client.get(status_url).json() == {
+            "status": "preparing", "message": "Encoding the finished workout", "encoding_progress": 42,
+        }
+        encoding_page = client.get(f"/runs/{preparing_id}").text
+        assert 'max="100" value="42"' in encoding_page
+        assert 'aria-hidden="true">42%</span>' in encoding_page
+
+        store.update(preparing_id, "ready")
+        assert client.get(status_url).json() == {"status": "ready", "message": "", "encoding_progress": None}
 
 
 def test_schedule_preserves_section_start_and_uses_spare_tail():
@@ -174,10 +194,16 @@ def test_render_and_navidrome_protocol(tmp_path, monkeypatch):
     monkeypatch.setattr(audio.shutil, "which", lambda program: "fixture" if program == "espeak-ng" else which(program))
     workout = Workout("Custom", (Section(Activity.WARM_UP, 2), Section(Activity.RUN, 4), Section(Activity.COOL_DOWN, 2)))
     output = tmp_path / "workout.m4a"
+    encoding_progress = []
     with httpx.Client(transport=httpx.MockTransport(upstream)) as client:
         navidrome = Navidrome(NavidromeConfig("http://navidrome.test", "test-user", "test-password"), client)
         assert [playlist.name for playlist in navidrome.playlists()] == ["Running", "Walking"]
-        audio.render(navidrome, workout, "r", "w", output, lambda message: None, scratch_dir=tmp_path)
+        audio.render(navidrome, workout, "r", "w", output, lambda message: None, scratch_dir=tmp_path,
+                     report_encoding=lambda message, percent: encoding_progress.append(percent))
+    assert encoding_progress == sorted(set(encoding_progress))
+    assert encoding_progress[0] == 0
+    assert 0 < encoding_progress[1] < 100
+    assert encoding_progress[-1] == 100
     assert [(endpoint, track_id) for endpoint, track_id in requests if endpoint == "stream"] == [
         ("stream", "bad"), ("stream", "walk"), ("stream", "run"),
     ]

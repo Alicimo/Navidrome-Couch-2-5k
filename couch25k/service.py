@@ -57,10 +57,14 @@ class Workouts:
 
     def _render(self, run_id: str, config: NavidromeConfig, workout: Workout, running_id: str, walking_id: str):
         temporary = self.media / f".{run_id}.tmp"
+
+        def report_encoding(message: str, percent: int):
+            self.store.update(run_id, "preparing", message, encoding_progress=percent)
+
         try:
             with httpx.Client(timeout=httpx.Timeout(30, connect=10)) as http:
-                render(Navidrome(config, http), workout, running_id, walking_id, temporary,
-                       lambda message: self.store.update(run_id, "preparing", message), scratch_dir=self.scratch)
+                render(Navidrome(config, http), workout, running_id, walking_id, temporary, LOGGER.debug,
+                       scratch_dir=self.scratch, report_encoding=report_encoding)
             temporary.replace(self.path(run_id))
             self.store.update(run_id, "ready")
         except (AudioError, NavidromeError) as error:
