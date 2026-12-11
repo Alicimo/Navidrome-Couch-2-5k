@@ -147,11 +147,15 @@ def create_app() -> Litestar:
         return home_redirect(view, message, from_run)
 
     @get("/runs/{run_id:str}", sync_to_thread=True)
-    def run_page(run_id: FromPath[str], message: FromQuery[str] = "") -> Response[str]:
+    def run_page(request: Request, run_id: FromPath[str], message: FromQuery[str] = "") -> Response[str]:
         workouts.prune()
         run = get_run(run_id)
-        audio_url = workouts.url(run_id) if run.status == "ready" and workouts.path(run_id).is_file() else None
-        return html("run.html", run=run, audio_url=audio_url, message=message)
+        audio_url = vlc_url = None
+        if run.status == "ready" and workouts.path(run_id).is_file():
+            audio_url = workouts.url(run)
+            stream_url = str(request.base_url).rstrip("/") + audio_url
+            vlc_url = "vlc-x-callback://x-callback-url/stream?" + urlencode({"url": stream_url})
+        return html("run.html", run=run, audio_url=audio_url, vlc_url=vlc_url, message=message)
 
     @get("/runs/{run_id:str}/status", sync_to_thread=True)
     def run_status(run_id: FromPath[str]) -> Response[dict[str, str | int | None]]:
@@ -181,14 +185,16 @@ def create_app() -> Litestar:
     async def media(scope: Scope, receive: Receive, send: Send) -> None:
         if scope.get("method") not in {"GET", "HEAD"}:
             raise HTTPException(status_code=405)
-        filename = re.fullmatch(r"/([0-9a-f]{32})\.m4a/?", scope["path"])
-        if not filename:
+        match = re.fullmatch(r"/([0-9a-f]{32})(?:\.m4a|/([^/]+\.m4a))/?", scope["path"])
+        if not match:
             raise NotFoundException()
-        run = await sync_to_thread(get_run, filename[1])
+        run = await sync_to_thread(get_run, match[1])
+        filename = workouts.filename(run)
         path = workouts.path(run.id)
-        if run.status != "ready" or not path.is_file():
+        if (match[2] is not None and match[2] != filename) or run.status != "ready" or not path.is_file():
             raise NotFoundException("Workout audio is unavailable.")
-        await FileResponse(path, media_type="audio/mp4")(scope, receive, send)
+        await FileResponse(path, media_type="audio/mp4", filename=filename,
+                           content_disposition_type="inline")(scope, receive, send)
 
     @get("/healthz", sync_to_thread=False)
     def health() -> dict[str, str]:

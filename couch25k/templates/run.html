@@ -17,12 +17,13 @@
       <p role="alert">{{ run.message }}</p>
     {% elif audio_url %}
       <h2>Ready to play</h2>
-      <audio controls preload="metadata" src="{{ audio_url }}" aria-label="Audio for {{ run.workout.title }}"></audio>
+      <audio controls preload="metadata" src="{{ audio_url }}" data-workout-audio="{{ run.workout.title }}" aria-label="Audio for {{ run.workout.title }}"></audio>
     {% else %}
       <h2>Audio expired</h2>
       <p>Prepare this workout again for a fresh mix.</p>
     {% endif %}
     <div class="actions">
+      {% if vlc_url %}<a class="button" href="{{ vlc_url }}">Open in VLC</a>{% endif %}
       {% if run.completed_at %}<strong class="completed">Completed</strong>{% endif %}
       {% if run.status == 'ready' and not run.completed_at %}
         <form action="/runs/{{ run.id }}/complete" method="post"><button type="submit" class="subtle">Mark complete</button></form>

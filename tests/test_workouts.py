@@ -4,7 +4,7 @@ import shutil
 import subprocess
 import wave
 from pathlib import Path
-from urllib.parse import urlencode
+from urllib.parse import parse_qs, urlencode, urlsplit
 
 import httpx
 import numpy as np
@@ -93,15 +93,22 @@ def test_custom_workout_and_media_routes(tmp_path, monkeypatch):
         assert "above+zero" in error.headers["location"]
 
         player = client.get(f"/runs/{run_id}")
-        assert f'<audio controls preload="metadata" src="/app/static/{run_id}.m4a"' in player.text
-        url = f"/app/static/{run_id}.m4a"
+        url = f"/app/static/{run_id}/Custom%20workout.m4a"
+        assert f'<audio controls preload="metadata" src="{url}"' in player.text
+        vlc_url = player.text.split('href="vlc-x-callback:', 1)[1].split('"', 1)[0]
+        vlc_link = urlsplit(f"vlc-x-callback:{vlc_url}")
+        assert (vlc_link.netloc, vlc_link.path) == ("x-callback-url", "/stream")
+        assert parse_qs(vlc_link.query) == {"url": [f"http://testserver.local{url}"]}
         response = client.get(url, headers={"Range": "bytes=0-1"})
         assert response.status_code == 206
         assert response.headers["content-type"] == "audio/mp4"
         assert response.headers["content-range"] == "bytes 0-1/10"
+        assert response.headers["content-disposition"] == "inline; filename*=utf-8''Custom%20workout.m4a"
         assert response.content == b"mo"
         assert client.head(url).headers["content-length"] == "10"
         assert client.get(url, headers={"Range": "bytes=100-"}).status_code == 416
+        assert client.get(f"/app/static/{run_id}.m4a").content == b"mock-audio"
+        assert client.get(f"/app/static/{run_id}/Other.m4a").status_code == 404
         assert client.post(f"/runs/{run_id}/complete", follow_redirects=False).status_code == 303
         assert store.get(run_id).completed_at
 
@@ -119,6 +126,7 @@ def test_custom_workout_and_media_routes(tmp_path, monkeypatch):
         encoding_page = client.get(f"/runs/{preparing_id}").text
         assert 'max="100" value="42"' in encoding_page
         assert 'aria-hidden="true">42%</span>' in encoding_page
+        assert "Open in VLC" not in encoding_page
 
         store.update(preparing_id, "ready")
         assert client.get(status_url).json() == {"status": "ready", "message": "", "encoding_progress": None}

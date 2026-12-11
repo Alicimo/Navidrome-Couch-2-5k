@@ -23,7 +23,9 @@ With Tailscale connected on both devices, bind the app to the host's tailnet IP.
 uv run --env-file .env uvicorn app:create_app --factory --host "$(tailscale ip -4)" --port 8501
 ```
 
-Open `http://TAILNET_IP:8501` in Safari. Prepare a workout, tap Play, then lock the phone and listen for several music changes and spoken cues. Check pause, resume, and seeking.
+Open `http://TAILNET_IP:8501` in Safari. Prepare a workout, tap Play, then lock the phone and listen for several music changes and spoken cues. With the phone still locked, pause and resume from your headphones. Try once after a short pause and again after a minute. Repeat using the lock-screen controls and check that seeking works.
+
+With VLC for iOS installed, tap **Open in VLC** on the prepared workout page and confirm the handoff if iOS prompts. VLC streams the file from the same server. Repeat the locked playback checks in VLC, then return to the workout page to mark it complete.
 
 ## Deploy on NixOS
 
@@ -54,7 +56,7 @@ Use `nix develop` to enter a shell with Python, uv, FFmpeg, and eSpeak NG. `nix 
 
 Include [the nginx location](deploy/nginx.conf) in the HTTPS server block for the domain you assign. Change the upstream address if nginx is on another machine and bind the app to an address the proxy can reach. Run one app process on the host. Configure access at nginx or the network boundary because the app has no login.
 
-Litestar serves prepared workouts as `audio/mp4` at `/app/static/<id>.m4a` and supports byte-range requests for seeking.
+Litestar serves prepared workouts as `audio/mp4` at `/app/static/<id>/<workout name>.m4a` and supports byte-range requests for seeking. The shorter `/app/static/<id>.m4a` URL also works.
 
 After preparing a file, check for `206 Partial Content` with a request through your domain:
 
@@ -63,7 +65,7 @@ curl -sS -D - -o /dev/null -H 'Range: bytes=0-1' \
   'https://workouts.example.net/app/static/WORKOUT_ID.m4a'
 ```
 
-On the target iPhone, play the workout in Safari, lock the screen, and check that several cues and music changes play. Check pause, resume, and seeking too.
+On the target iPhone, repeat the locked playback checks above using the deployed HTTPS URL.
 
 ## Storage
 

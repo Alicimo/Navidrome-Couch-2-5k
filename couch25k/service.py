@@ -1,14 +1,16 @@
 import logging
 import os
+import re
 import shutil
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from urllib.parse import quote
 
 import httpx
 
 from couch25k.audio import AudioError, render
 from couch25k.navidrome import Navidrome, NavidromeConfig, NavidromeError
-from couch25k.storage import Store
+from couch25k.storage import Run, Store
 from couch25k.workouts import Workout
 
 LOGGER = logging.getLogger(__name__)
@@ -34,8 +36,13 @@ class Workouts:
     def path(self, run_id: str) -> Path:
         return self.media / f"{run_id}.m4a"
 
-    def url(self, run_id: str) -> str:
-        return f"/app/static/{run_id}.m4a"
+    @staticmethod
+    def filename(run: Run) -> str:
+        title = re.sub(r"[^\w -]+", "-", run.workout.title).strip(" -") or "Workout"
+        return f"{title}.m4a"
+
+    def url(self, run: Run) -> str:
+        return f"/app/static/{run.id}/{quote(self.filename(run))}"
 
     def prune(self):
         for run_id in self.store.expire():

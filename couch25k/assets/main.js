@@ -86,3 +86,40 @@ if (status) {
   }
   window.setTimeout(checkStatus, 500);
 }
+
+const workoutAudio = document.querySelector('[data-workout-audio]');
+if (workoutAudio) {
+  if (navigator.audioSession) navigator.audioSession.type = 'playback';
+
+  const mediaSession = navigator.mediaSession;
+  if (mediaSession) {
+    mediaSession.setActionHandler('play', () => {
+      workoutAudio.play().catch(error => {
+        if (error.name !== 'AbortError') console.warn('Could not resume workout audio.', error);
+      });
+    });
+    mediaSession.setActionHandler('pause', () => workoutAudio.pause());
+
+    // Keep lock-screen scrubbing available when Safari routes commands to our handlers.
+    try {
+      mediaSession.setActionHandler('seekto', ({ seekTime }) => {
+        if (Number.isFinite(seekTime)) workoutAudio.currentTime = seekTime;
+      });
+    } catch { /* Older browsers may only support a subset of actions. */ }
+
+    if (typeof MediaMetadata === 'function') {
+      mediaSession.metadata = new MediaMetadata({
+        title: workoutAudio.dataset.workoutAudio,
+        artist: 'Couch to 5K',
+      });
+    }
+
+    function syncPlaybackState() {
+      mediaSession.playbackState = workoutAudio.ended ? 'none' : workoutAudio.paused ? 'paused' : 'playing';
+    }
+
+    for (const event of ['play', 'pause', 'ended']) {
+      workoutAudio.addEventListener(event, syncPlaybackState);
+    }
+  }
+}
