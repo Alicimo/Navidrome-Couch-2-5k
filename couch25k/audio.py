@@ -30,6 +30,8 @@ CUES = {
     Activity.COOL_DOWN: "Start your cool-down walk.",
 }
 FINISH = "Workout complete."
+COUNTDOWN = ("Three.", "Two.", "One.")
+MIN_COUNTDOWN_SECTION = 6
 
 
 class AudioError(Exception):
@@ -204,15 +206,42 @@ def spoken(text: str, scratch: Path, number: int) -> PCM:
     return decode(raw, scratch / f"cue-{number}.wav")
 
 
+def cue_schedule(workout: Workout) -> list[tuple[int, str]]:
+    transitions = [CUES[section.activity] for section in workout.sections] + [FINISH]
+    position = 0
+    timeline = [(position, transitions[0])]
+    for section, transition in zip(workout.sections, transitions[1:]):
+        position += section.seconds * RATE
+        if section.seconds >= 300:
+            warning_seconds, warning_time = 60, "one minute"
+        elif section.seconds >= 180:
+            warning_seconds, warning_time = 30, "thirty seconds"
+        else:
+            warning_seconds, warning_time = 0, ""
+        if warning_seconds:
+            warning = (f"{warning_time.capitalize()} left." if transition == FINISH
+                       else f"In {warning_time}, {transition.lower()}")
+            timeline.append((position - warning_seconds * RATE, warning))
+        # Leave room for the previous section's start cue before counting down.
+        if section.seconds >= MIN_COUNTDOWN_SECTION:
+            for seconds, number in zip(range(len(COUNTDOWN), 0, -1), COUNTDOWN):
+                timeline.append((position - seconds * RATE, number))
+        timeline.append((position, transition))
+    return timeline
+
+
 def mix_cues(output: np.memmap, cues: list[tuple[int, PCM]]):
     previous_end = 0
     for index, (start, audio) in enumerate(cues):
         has_next = index + 1 < len(cues)
         next_start = cues[index + 1][0] if has_next else len(output)
         end = min(start + audio.frames, next_start)
+        # Keep the music ducked between one-second countdown beats and through the transition.
+        hold_before = index > 0 and start - cues[index - 1][0] <= RATE
+        hold_after = has_next and next_start - start <= RATE
         # Split short gaps between adjacent cues so their music fades never overlap.
-        attack = min(CUE_PADDING, (start - previous_end) // (2 if index else 1))
-        release = min(CUE_PADDING, (next_start - end) // (2 if has_next else 1))
+        attack = 0 if hold_before else min(CUE_PADDING, (start - previous_end) // (2 if index else 1))
+        release = 0 if hold_after else min(CUE_PADDING, (next_start - end) // (2 if has_next else 1))
         if attack:
             gain = DUCK_GAIN + (1 - DUCK_GAIN) * ramp(attack)[::-1]
             output[start - attack:start] = output[start - attack:start] * gain
@@ -226,6 +255,8 @@ def mix_cues(output: np.memmap, cues: list[tuple[int, PCM]]):
             voice[:fade] *= ramp(fade)
             voice[-fade:] *= ramp(fade)[::-1]
         output[start:end] = output[start:end] * DUCK_GAIN + voice * 0.75
+        if hold_after:
+            output[end:next_start] = output[end:next_start] * DUCK_GAIN
         previous_end = end
 
 
@@ -297,7 +328,8 @@ def render(navidrome: Navidrome, workout: Workout, running_id: str, walking_id: 
             pools[playlist_id] = TrackPool(navidrome.tracks(playlist_id), rng)
         clips = schedule(workout, sources, pools.get(running_id), pools.get(walking_id), report)
         report("Mixing music and spoken cues")
-        phrases = dict.fromkeys([*(CUES[section.activity] for section in workout.sections), FINISH])
+        timeline = cue_schedule(workout)
+        phrases = dict.fromkeys(text for _, text in timeline)
         cues = {text: spoken(text, scratch, number) for number, text in enumerate(phrases)}
         audio_file = scratch / "mix.pcm"
         workout_frames = workout.seconds * RATE
@@ -305,13 +337,7 @@ def render(navidrome: Navidrome, workout: Workout, running_id: str, walking_id: 
         total_frames = workout_frames + finish.frames
         mix = np.memmap(audio_file, mode="w+", dtype=SAMPLE, shape=(total_frames, CHANNELS))
         mix_music(mix, clips)
-        position = 0
-        cue_timeline = []
-        for section in workout.sections:
-            cue_timeline.append((position, cues[CUES[section.activity]]))
-            position += section.seconds * RATE
-        cue_timeline.append((workout_frames, finish))
-        mix_cues(mix, cue_timeline)
+        mix_cues(mix, [(start, cues[text]) for start, text in timeline])
         mix.flush()
         del mix
         message = "Encoding the finished workout"

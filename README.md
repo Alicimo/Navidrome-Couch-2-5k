@@ -2,6 +2,8 @@
 
 Make an audio workout from your Navidrome playlists. Pick an NHS workout or build a custom one. The app prepares a single audio file with music and spoken cues, then opens the player. Afterward, use **Mark complete** to log the session.
 
+You’ll hear “three, two, one” before the next section or the end of the workout. Sections of five minutes or more get a one-minute warning, and sections from three minutes up to five get a 30-second warning. Custom sections under six seconds go straight to the next cue.
+
 ## Run locally
 
 Install Python 3.11 or later, [uv](https://docs.astral.sh/uv/), FFmpeg, and eSpeak NG. On Debian or Ubuntu, the audio tools are available as `ffmpeg` and `espeak-ng`. The same package names work with Nix. On a Nix-equipped host, use `nix shell nixpkgs#ffmpeg nixpkgs#espeak-ng` to make both commands available.
