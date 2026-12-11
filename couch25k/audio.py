@@ -23,14 +23,14 @@ DUCK_GAIN = 0.26
 SAMPLE = np.dtype("<i2")
 BLOCK = RATE * 4
 COMMAND_TIMEOUT = 600
-CUES = {
-    Activity.WARM_UP: "Start your warm-up walk.",
-    Activity.RUN: "Start running.",
-    Activity.WALK: "Start walking.",
-    Activity.COOL_DOWN: "Start your cool-down walk.",
+CUE_DIR = Path(__file__).with_name("cues")
+CUE_TARGETS = {
+    Activity.WARM_UP: "warm-up",
+    Activity.RUN: "run",
+    Activity.WALK: "walk",
+    Activity.COOL_DOWN: "cool-down",
 }
-FINISH = "Workout complete."
-COUNTDOWN = ("Three.", "Two.", "One.")
+COUNTDOWN_LEAD = 2 * RATE
 MIN_COUNTDOWN_SECTION = 6
 
 
@@ -155,7 +155,7 @@ def schedule(workout: Workout, sources: Sources, running: TrackPool | None, walk
                 unblended = last.end - max(last.start, prior_end)
                 overlap = min(CROSSFADE, unblended // 2, audio.frames // 2)
                 if first:
-                    # The incoming track starts on the cue. Blend the spare tail of the outgoing track.
+                    # The incoming track starts at the section boundary. Blend in any spare outgoing tail.
                     last.frames += min(overlap, last.audio.frames - last.frames, remaining // 2)
                     overlap = 0
             start = cursor - overlap
@@ -167,7 +167,7 @@ def schedule(workout: Workout, sources: Sources, running: TrackPool | None, walk
 
 
 def read_pcm(reader: wave.Wave_read, frames: int) -> np.ndarray:
-    return np.frombuffer(reader.readframes(frames), dtype=SAMPLE).reshape(-1, CHANNELS)
+    return np.frombuffer(reader.readframes(frames), dtype=SAMPLE).reshape(-1, reader.getnchannels())
 
 
 def ramp(frames: int) -> np.ndarray:
@@ -200,33 +200,34 @@ def mix_music(output: np.memmap, clips: list[Clip]):
         previous_end = clip.end
 
 
-def spoken(text: str, scratch: Path, number: int) -> PCM:
-    raw = scratch / f"speech-{number}.wav"
-    command(["espeak-ng", "-v", "en", "-w", str(raw), text], "Could not generate spoken cues on the server.")
-    return decode(raw, scratch / f"cue-{number}.wav")
+def load_cue(name: str) -> PCM:
+    path = CUE_DIR / name
+    try:
+        with wave.open(str(path), "rb") as reader:
+            frames = reader.getnframes()
+            if (reader.getnchannels(), reader.getsampwidth(), reader.getframerate()) != (1, SAMPLE.itemsize, RATE):
+                raise AudioError(f"Bundled spoken cue has an invalid audio format: {name}")
+    except (OSError, EOFError, wave.Error):
+        raise AudioError(f"Could not read bundled spoken cue: {name}") from None
+    if frames < 1:
+        raise AudioError(f"Bundled spoken cue is empty: {name}")
+    return PCM(path, frames)
 
 
 def cue_schedule(workout: Workout) -> list[tuple[int, str]]:
-    transitions = [CUES[section.activity] for section in workout.sections] + [FINISH]
+    targets = [CUE_TARGETS[section.activity] for section in workout.sections] + ["finish"]
     position = 0
-    timeline = [(position, transitions[0])]
-    for section, transition in zip(workout.sections, transitions[1:]):
+    timeline = [(position, f"direct/{targets[0]}.wav")]
+    for section, target in zip(workout.sections, targets[1:]):
         position += section.seconds * RATE
         if section.seconds >= 300:
-            warning_seconds, warning_time = 60, "one minute"
+            timeline.append((position - 60 * RATE, f"warning-60/{target}.wav"))
         elif section.seconds >= 180:
-            warning_seconds, warning_time = 30, "thirty seconds"
-        else:
-            warning_seconds, warning_time = 0, ""
-        if warning_seconds:
-            warning = (f"{warning_time.capitalize()} left." if transition == FINISH
-                       else f"In {warning_time}, {transition.lower()}")
-            timeline.append((position - warning_seconds * RATE, warning))
-        # Leave room for the previous section's start cue before counting down.
+            timeline.append((position - 30 * RATE, f"warning-30/{target}.wav"))
         if section.seconds >= MIN_COUNTDOWN_SECTION:
-            for seconds, number in zip(range(len(COUNTDOWN), 0, -1), COUNTDOWN):
-                timeline.append((position - seconds * RATE, number))
-        timeline.append((position, transition))
+            timeline.append((position - COUNTDOWN_LEAD, f"countdown/{target}.wav"))
+        else:
+            timeline.append((position, f"direct/{target}.wav"))
     return timeline
 
 
@@ -236,12 +237,9 @@ def mix_cues(output: np.memmap, cues: list[tuple[int, PCM]]):
         has_next = index + 1 < len(cues)
         next_start = cues[index + 1][0] if has_next else len(output)
         end = min(start + audio.frames, next_start)
-        # Keep the music ducked between one-second countdown beats and through the transition.
-        hold_before = index > 0 and start - cues[index - 1][0] <= RATE
-        hold_after = has_next and next_start - start <= RATE
         # Split short gaps between adjacent cues so their music fades never overlap.
-        attack = 0 if hold_before else min(CUE_PADDING, (start - previous_end) // (2 if index else 1))
-        release = 0 if hold_after else min(CUE_PADDING, (next_start - end) // (2 if has_next else 1))
+        attack = min(CUE_PADDING, (start - previous_end) // (2 if index else 1))
+        release = min(CUE_PADDING, (next_start - end) // (2 if has_next else 1))
         if attack:
             gain = DUCK_GAIN + (1 - DUCK_GAIN) * ramp(attack)[::-1]
             output[start - attack:start] = output[start - attack:start] * gain
@@ -254,9 +252,7 @@ def mix_cues(output: np.memmap, cues: list[tuple[int, PCM]]):
         if fade:
             voice[:fade] *= ramp(fade)
             voice[-fade:] *= ramp(fade)[::-1]
-        output[start:end] = output[start:end] * DUCK_GAIN + voice * 0.75
-        if hold_after:
-            output[end:next_start] = output[end:next_start] * DUCK_GAIN
+        output[start:end] = output[start:end] * DUCK_GAIN + voice
         previous_end = end
 
 
@@ -316,8 +312,6 @@ def render(navidrome: Navidrome, workout: Workout, running_id: str, walking_id: 
            report_encoding: Callable[[str, int], None] | None = None):
     if not shutil.which("ffmpeg"):
         raise AudioError("Install FFmpeg on the server to render workout audio.")
-    if not shutil.which("espeak-ng"):
-        raise AudioError("Install eSpeak NG on the server to generate spoken cues.")
     rng = random.Random()
     with TemporaryDirectory(prefix="render-", dir=scratch_dir) as temporary:
         scratch = Path(temporary)
@@ -329,15 +323,13 @@ def render(navidrome: Navidrome, workout: Workout, running_id: str, walking_id: 
         clips = schedule(workout, sources, pools.get(running_id), pools.get(walking_id), report)
         report("Mixing music and spoken cues")
         timeline = cue_schedule(workout)
-        phrases = dict.fromkeys(text for _, text in timeline)
-        cues = {text: spoken(text, scratch, number) for number, text in enumerate(phrases)}
+        cues = {name: load_cue(name) for name in dict.fromkeys(name for _, name in timeline)}
         audio_file = scratch / "mix.pcm"
-        workout_frames = workout.seconds * RATE
-        finish = cues[FINISH]
-        total_frames = workout_frames + finish.frames
+        finish_start, finish = timeline[-1]
+        total_frames = max(workout.seconds * RATE, finish_start + cues[finish].frames)
         mix = np.memmap(audio_file, mode="w+", dtype=SAMPLE, shape=(total_frames, CHANNELS))
         mix_music(mix, clips)
-        mix_cues(mix, [(start, cues[text]) for start, text in timeline])
+        mix_cues(mix, [(start, cues[name]) for start, name in timeline])
         mix.flush()
         del mix
         message = "Encoding the finished workout"

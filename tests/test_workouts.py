@@ -146,12 +146,12 @@ def test_schedule_preserves_section_start_and_uses_spare_tail():
     assert [clip.end / audio.RATE for clip in clips] == [6, 10, 14]
 
 
-def make_tone(path, seconds, hz):
+def make_tone(path, seconds, hz, *, channels=2):
     samples = np.arange(round(seconds * audio.RATE))
     tone = (np.sin(samples * (2 * np.pi * hz / audio.RATE)) * 12000).astype("<i2")
     with wave.open(str(path), "wb") as writer:
-        writer.setparams((2, 2, audio.RATE, 0, "NONE", "not compressed"))
-        writer.writeframes(np.repeat(tone[:, None], 2, axis=1).tobytes())
+        writer.setparams((channels, 2, audio.RATE, 0, "NONE", "not compressed"))
+        writer.writeframes(np.repeat(tone[:, None], channels, axis=1).tobytes())
     return audio.PCM(path, len(tone))
 
 
@@ -162,18 +162,28 @@ def test_cue_schedule_warns_for_long_sections_and_counts_down_to_boundaries():
         Section(Activity.WALK, 5),
         Section(Activity.RUN, 180),
     ))
-    assert [(start // audio.RATE, text) for start, text in audio.cue_schedule(workout)] == [
-        (0, "Start your warm-up walk."),
-        (240, "In one minute, start running."),
-        (297, "Three."), (298, "Two."), (299, "One."),
-        (300, "Start running."),
-        (387, "Three."), (388, "Two."), (389, "One."),
-        (390, "Start walking."),
-        (395, "Start running."),
-        (545, "Thirty seconds left."),
-        (572, "Three."), (573, "Two."), (574, "One."),
-        (575, "Workout complete."),
+    assert [(start // audio.RATE, name) for start, name in audio.cue_schedule(workout)] == [
+        (0, "direct/warm-up.wav"),
+        (240, "warning-60/run.wav"),
+        (298, "countdown/run.wav"),
+        (388, "countdown/walk.wav"),
+        (395, "direct/run.wav"),
+        (545, "warning-30/finish.wav"),
+        (573, "countdown/finish.wav"),
     ]
+    short_workout = Workout("Short", (Section(Activity.WALK, 1),))
+    assert audio.cue_schedule(short_workout)[-1] == (audio.RATE, "direct/finish.wav")
+
+
+def test_bundled_cues_fit_mix_headroom():
+    for group in ("direct", "countdown", "warning-30", "warning-60"):
+        for target in (*audio.CUE_TARGETS.values(), "finish"):
+            cue = audio.load_cue(f"{group}/{target}.wav")
+            with wave.open(str(cue.path), "rb") as reader:
+                voice = audio.read_pcm(reader, cue.frames).astype(np.int32)
+            assert voice.shape == (cue.frames, 1)
+            peak = np.max(np.abs(voice))
+            assert 0 < peak < 32767 * (1 - 0.8 * audio.DUCK_GAIN)
 
 
 def test_cue_ducks_music_gradually_on_both_sides(tmp_path):
@@ -193,12 +203,12 @@ def test_cue_ducks_music_gradually_on_both_sides(tmp_path):
 
 
 def test_music_stays_ducked_through_countdown_and_transition(tmp_path):
-    silent_cue = make_tone(tmp_path / "cue.wav", 0.2, 0)
+    silent_cue = make_tone(tmp_path / "cue.wav", 3.2, 0, channels=1)
     music = np.full((6 * audio.RATE, audio.CHANNELS), 10000, dtype=audio.SAMPLE)
 
-    audio.mix_cues(music, [(time * audio.RATE, silent_cue) for time in range(1, 5)])
+    audio.mix_cues(music, [(audio.RATE, silent_cue)])
 
-    end = 4 * audio.RATE + silent_cue.frames
+    end = audio.RATE + silent_cue.frames
     assert np.all(music[audio.RATE:end] == 2600)
     assert music[audio.RATE - audio.CUE_PADDING - 1, 0] == 10000
     assert music[end + audio.CUE_PADDING, 0] == 10000
@@ -230,10 +240,12 @@ def test_render_and_navidrome_protocol(tmp_path, monkeypatch):
             return httpx.Response(200, content=payload)
         return httpx.Response(200, json={"subsonic-response": body})
 
-    monkeypatch.setattr(audio, "spoken", lambda text, scratch, number: make_tone(scratch / f"cue-{number}.wav", 0.1, 880))
-    which = shutil.which
-    monkeypatch.setattr(audio.shutil, "which", lambda program: "fixture" if program == "espeak-ng" else which(program))
-    workout = Workout("Custom", (Section(Activity.WARM_UP, 2), Section(Activity.RUN, 6), Section(Activity.COOL_DOWN, 2)))
+    def load_fixture_cue(name):
+        seconds = 3.2 if name.startswith("countdown/") else 0.1
+        return make_tone(tmp_path / name.replace("/", "-"), seconds, 880, channels=1)
+
+    monkeypatch.setattr(audio, "load_cue", load_fixture_cue)
+    workout = Workout("Custom", (Section(Activity.WARM_UP, 2), Section(Activity.RUN, 6), Section(Activity.COOL_DOWN, 6)))
     output = tmp_path / "workout.m4a"
     encoding_progress = []
     with httpx.Client(transport=httpx.MockTransport(upstream)) as client:
@@ -254,8 +266,8 @@ def test_render_and_navidrome_protocol(tmp_path, monkeypatch):
         "ffmpeg", "-v", "error", "-i", str(output), "-f", "s16le", "-ac", "1", "-",
     ])
     samples = np.frombuffer(pcm, dtype="<i2")
-    assert 10.09 < len(samples) / audio.RATE < 10.14
-    for time in (0, 2, 5, 6, 7, 8, 10):
+    assert 15.19 < len(samples) / audio.RATE < 15.24
+    for time in (0, 2, 6, 8, 12, 14, 15):
         # A spoken cue is represented by 880 Hz in these fixtures.
         first = round((time + 0.02) * audio.RATE)
         window = samples[first:first + audio.RATE // 25]

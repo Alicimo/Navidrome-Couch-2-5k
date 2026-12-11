@@ -4,9 +4,11 @@ Make an audio workout from your Navidrome playlists. Pick an NHS workout or buil
 
 You’ll hear “three, two, one” before the next section or the end of the workout. Sections of five minutes or more get a one-minute warning, and sections from three minutes up to five get a 30-second warning. Custom sections under six seconds go straight to the next cue.
 
+The app mixes bundled cues generated with Kyutai’s Pocket TTS 4.0.1 and Alba MacKenna’s voice. The countdown is spoken as one phrase, and the music changes at the scheduled section boundary. Cue playback uses local audio files. [Pocket TTS model card](https://huggingface.co/kyutai/pocket-tts) · [Alba MacKenna voice credits and license](https://huggingface.co/kyutai/tts-voices#alba-mackenna)
+
 ## Run locally
 
-Install Python 3.11 or later, [uv](https://docs.astral.sh/uv/), FFmpeg, and eSpeak NG. On Debian or Ubuntu, the audio tools are available as `ffmpeg` and `espeak-ng`. The same package names work with Nix. On a Nix-equipped host, use `nix shell nixpkgs#ffmpeg nixpkgs#espeak-ng` to make both commands available.
+Install Python 3.11 or later, [uv](https://docs.astral.sh/uv/), and FFmpeg. On Debian or Ubuntu, install the `ffmpeg` package. On a Nix-equipped host, use `nix shell nixpkgs#ffmpeg`.
 
 Copy `.env.example` to `.env` and set your Navidrome base URL, username, and password. Include any base path in the URL if Navidrome is installed under one. The account needs access to both playlists and permission to stream their tracks.
 
@@ -52,7 +54,7 @@ Create the environment file outside the Nix store using [`.env.example`](.env.ex
 
 The service defaults to `127.0.0.1:8501` for the nginx setup below. Set `listenAddress` or `port` if your proxy uses a different address or port. systemd keeps the database at `/var/lib/navidrome-couch-2-5k/workouts.sqlite3` and the generated audio under its `app/static/` subdirectory.
 
-Use `nix develop` to enter a shell with Python, uv, FFmpeg, and eSpeak NG. `nix build` builds the packaged launcher with the Python dependencies from `uv.lock`.
+Use `nix develop` to enter a shell with Python, uv, and FFmpeg. `nix build` builds the packaged launcher with the Python dependencies from `uv.lock`.
 
 ## Deploy behind nginx
 
@@ -80,5 +82,15 @@ For deployment, set `COUCH25K_DATA_DIR` to move the database and scratch files a
 ```sh
 uv run pytest -q
 ```
+
+## Regenerate spoken cues
+
+Run the cue generator with FFmpeg available. The first run downloads the Pocket TTS model and voice assets.
+
+```sh
+uv run --python 3.12 --script scripts/generate_cues.py /tmp/couch25k-cues
+```
+
+Review the WAVs before putting them in `couch25k/cues/`. The generator copies the approved running countdown from that directory. Use `--regenerate-running-countdown` to synthesize a fresh take.
 
 The bundled workouts follow the [NHS Couch to 5K schedule](https://www.nhs.uk/better-health/get-active/get-running-with-couch-to-5k/couch-to-5k-running-plan/).

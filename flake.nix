@@ -37,7 +37,7 @@
         {
           default = pkgs.writeShellApplication {
             name = "navidrome-couch-2-5k";
-            runtimeInputs = [ pkgs.ffmpeg pkgs.espeak-ng pythonEnv ];
+            runtimeInputs = [ pkgs.ffmpeg pythonEnv ];
             text = ''
               export COUCH25K_DATA_DIR="''${COUCH25K_DATA_DIR:-''${XDG_DATA_HOME:-$HOME/.local/share}/navidrome-couch-2-5k}"
               export COUCH25K_MEDIA_DIR="''${COUCH25K_MEDIA_DIR:-$COUCH25K_DATA_DIR/app/static}"
@@ -49,7 +49,7 @@
       devShells = forSystems (system:
         let pkgs = nixpkgs.legacyPackages.${system}; in {
           default = pkgs.mkShell {
-            packages = [ pkgs.python313 pkgs.uv pkgs.ffmpeg pkgs.espeak-ng ];
+            packages = [ pkgs.python313 pkgs.uv pkgs.ffmpeg ];
           };
         });
 
